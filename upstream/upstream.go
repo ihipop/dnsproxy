@@ -61,6 +61,13 @@ type QUICTracer interface {
 // Options for AddressToUpstream func.  With these options we can configure the
 // upstream properties.
 type Options struct {
+	// DialContext creates an unencrypted connection to the upstream host:port.
+	// If set, it replaces bootstrap dialing and owns address resolution. TLS
+	// authentication still uses the configured upstream hostname. It must be
+	// safe for concurrent calls and honor ctx. UDP connections must implement
+	// net.PacketConn for QUIC. DNSCrypt does not support this option.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+
 	// Logger is used for logging during parsing and upstream exchange.  If nil,
 	// [slog.Default] is used.
 	Logger *slog.Logger
@@ -121,6 +128,7 @@ type Options struct {
 // NOTE:  Clone does not produce a deep copy of o.
 func (o *Options) Clone() (clone *Options) {
 	return &Options{
+		DialContext:               o.DialContext,
 		Bootstrap:                 o.Bootstrap,
 		Timeout:                   o.Timeout,
 		HTTPVersions:              o.HTTPVersions,
@@ -316,6 +324,9 @@ func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
 	case dnsstamps.StampProtoTypePlain:
 		return newPlain(&url.URL{Scheme: "udp", Host: stamp.ServerAddrStr}, opts)
 	case dnsstamps.StampProtoTypeDNSCrypt:
+		if opts.DialContext != nil {
+			return nil, errors.Error("DNSCrypt does not support DialContext")
+		}
 		return newDNSCrypt(upsURL, opts), nil
 	case dnsstamps.StampProtoTypeDoH:
 		return newDoH(&url.URL{Scheme: "https", Host: stamp.ProviderName, Path: stamp.Path}, opts)
@@ -404,6 +415,19 @@ type DialerInitializer func() (handler bootstrap.DialHandler, err error)
 // newDialerInitializer creates an initializer of the dialer that will dial the
 // addresses resolved from u using opts.
 func newDialerInitializer(u *url.URL, opts *Options) (di DialerInitializer) {
+	if opts.DialContext != nil {
+		return func() (bootstrap.DialHandler, error) {
+			return func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if opts.Timeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+					defer cancel()
+				}
+				return opts.DialContext(ctx, network, u.Host)
+			}, nil
+		}
+	}
+
 	var l *slog.Logger
 	if opts.Logger != nil {
 		l = opts.Logger.With(slogutil.KeyPrefix, "bootstrap")

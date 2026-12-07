@@ -118,21 +118,16 @@ func (p *plainDNS) dialExchange(
 	// calls.
 	//
 	// TODO(f.setrakov): Consider supporting context timeout here.
-	conn.Conn, err = dial(context.WithoutCancel(ctx), network, "")
+	conn.Conn, err = dial(ctx, network, "")
 	if err != nil {
 		return nil, fmt.Errorf("dialing %s over %s: %w", p.addr.Host, network, err)
 	}
 	defer func(c net.Conn) { err = errors.WithDeferred(err, c.Close()) }(conn.Conn)
 
 	resp, _, err = client.ExchangeWithConnContext(ctx, upstreamReq, conn)
-	if isExpectedConnErr(err) {
-		if p.timeout > 0 {
-			ctx = context.WithoutCancel(ctx)
-			ctx, cancel = context.WithTimeout(ctx, p.timeout)
-			defer cancel()
-		}
+	if isExpectedConnErr(err) && ctx.Err() == nil {
 
-		conn.Conn, err = dial(context.WithoutCancel(ctx), network, "")
+		conn.Conn, err = dial(ctx, network, "")
 		if err != nil {
 			return nil, fmt.Errorf("dialing %s over %s again: %w", p.addr.Host, network, err)
 		}
