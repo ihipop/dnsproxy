@@ -121,7 +121,16 @@ func (p *plainDNS) dialExchange(
 	}
 	defer func(c net.Conn) { err = errors.WithDeferred(err, c.Close()) }(conn.Conn)
 
-	resp, _, err = client.ExchangeWithConnContext(ctx, upstreamReq, conn)
+	exchange := func() {
+		raw := conn.Conn
+		stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		defer stop()
+		resp, _, err = client.ExchangeWithConnContext(ctx, upstreamReq, conn)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
+	exchange()
 	if isExpectedConnErr(err) && ctx.Err() == nil {
 
 		conn.Conn, err = dial(ctx, network, "")
@@ -130,7 +139,7 @@ func (p *plainDNS) dialExchange(
 		}
 		defer func(c net.Conn) { err = errors.WithDeferred(err, c.Close()) }(conn.Conn)
 
-		resp, _, err = client.ExchangeWithConnContext(ctx, upstreamReq, conn)
+		exchange()
 	}
 
 	if err != nil {

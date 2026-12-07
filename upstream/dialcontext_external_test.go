@@ -130,3 +130,41 @@ func TestDialContextCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPExchangeCancellation(t *testing.T) {
+	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	arrived := make(chan struct{})
+	go func() {
+		b := make([]byte, 512)
+		if _, _, err := server.ReadFrom(b); err == nil {
+			close(arrived)
+		}
+	}()
+	u, err := upstream.AddressToUpstream("udp://"+server.LocalAddr().String(), &upstream.Options{Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := u.Exchange(ctx, new(dns.Msg).SetQuestion("cancel.test.", dns.TypeA)); result <- err }()
+	select {
+	case <-arrived:
+	case <-time.After(time.Second):
+		t.Fatal("query did not arrive")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("cancelled UDP exchange still waiting for a response")
+	}
+}
