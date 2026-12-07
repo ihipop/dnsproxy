@@ -276,8 +276,10 @@ func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
 	switch sch := uu.Scheme; sch {
 	case "sdns":
 		return parseStamp(uu, opts)
-	case "udp", "tcp":
+	case "udp":
 		return newPlain(uu, opts)
+	case "tcp":
+		return newDoT(uu, opts)
 	case "quic":
 		return newDoQ(uu, opts)
 	case "tls":

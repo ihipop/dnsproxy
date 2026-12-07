@@ -23,7 +23,7 @@ import (
 // TODO(ameshkov): use bootstrap timeout instead.
 const dialTimeout = 10 * time.Second
 
-// dnsOverTLS implements the [Upstream] interface for the DNS-over-TLS protocol.
+// dnsOverTLS implements pooled DNS streams, with optional TLS.
 type dnsOverTLS struct {
 	// addr is the DNS-over-TLS server URL.
 	addr *url.URL
@@ -54,9 +54,13 @@ type dnsOverTLS struct {
 	timeout time.Duration
 }
 
-// newDoT returns the DNS-over-TLS Upstream.
+// newDoT returns a pooled TCP or DNS-over-TLS upstream.
 func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
-	addPort(addr, defaultPortDoT)
+	if addr.Scheme == "tcp" {
+		addPort(addr, defaultPortPlain)
+	} else {
+		addPort(addr, defaultPortDoT)
+	}
 
 	tlsUps := &dnsOverTLS{
 		addr:      addr,
@@ -87,6 +91,9 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
 		timeout: opts.Timeout,
 	}
 
+	if addr.Scheme == "tcp" {
+		tlsUps.tlsConf = nil
+	}
 	runtime.SetFinalizer(tlsUps, (*dnsOverTLS).Close)
 
 	return tlsUps, nil
@@ -100,6 +107,11 @@ func (p *dnsOverTLS) Address() string { return p.addr.String() }
 
 // Exchange implements the [Upstream] interface for *dnsOverTLS.
 func (p *dnsOverTLS) Exchange(ctx context.Context, req *dns.Msg) (reply *dns.Msg, err error) {
+	if p.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+	}
 	h, err := p.getDialer()
 	if err != nil {
 		return nil, fmt.Errorf("getting conn to %s: %w", p.addr, err)
@@ -112,6 +124,9 @@ func (p *dnsOverTLS) Exchange(ctx context.Context, req *dns.Msg) (reply *dns.Msg
 
 	reply, err = p.exchangeWithConn(ctx, conn, req)
 	if err != nil {
+		if ctx.Err() != nil || !isExpectedConnErr(err) {
+			return nil, errors.WithDeferred(err, conn.Close())
+		}
 		// The pooled connection might have been closed already, see
 		// https://github.com/AdguardTeam/dnsproxy/issues/3.  The following
 		// connection from pool may also be malformed, so dial a new one.
@@ -125,12 +140,12 @@ func (p *dnsOverTLS) Exchange(ctx context.Context, req *dns.Msg) (reply *dns.Msg
 		)
 
 		// Retry.
-		conn, err = tlsDial(ctx, h, p.tlsConf.Clone())
+		conn, err = p.dial(ctx, h)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"dialing %s: connecting to %s: %w",
 				p.addr,
-				p.tlsConf.ServerName,
+				p.addr.Hostname(),
 				err,
 			)
 		}
@@ -170,8 +185,8 @@ func (p *dnsOverTLS) conn(ctx context.Context, h bootstrap.DialHandler) (conn ne
 	// Dial a new connection outside the lock, if needed.
 	defer func() {
 		if conn == nil {
-			conn, err = tlsDial(ctx, h, p.tlsConf.Clone())
-			err = errors.Annotate(err, "connecting to %s: %w", p.tlsConf.ServerName)
+			conn, err = p.dial(ctx, h)
+			err = errors.Annotate(err, "connecting to %s: %w", p.addr.Hostname())
 		}
 	}()
 
@@ -203,6 +218,13 @@ func (p *dnsOverTLS) conn(ctx context.Context, h bootstrap.DialHandler) (conn ne
 	return conn, nil
 }
 
+func (p *dnsOverTLS) dial(ctx context.Context, h bootstrap.DialHandler) (net.Conn, error) {
+	if p.tlsConf == nil {
+		return h(ctx, networkTCP, "")
+	}
+	return tlsDial(ctx, h, p.tlsConf.Clone())
+}
+
 func (p *dnsOverTLS) putBack(conn net.Conn) {
 	p.connsMu.Lock()
 	defer p.connsMu.Unlock()
@@ -221,6 +243,16 @@ func (p *dnsOverTLS) exchangeWithConn(
 	logBegin(ctx, p.logger, addr, networkTCP, req)
 	defer func() { logFinish(ctx, p.logger, addr, networkTCP, err) }()
 
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close(); close(done) })
+	defer func() {
+		if !stop() {
+			<-done
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}()
 	dnsConn := dns.Conn{Conn: conn}
 
 	if p.timeout > 0 {
@@ -243,7 +275,7 @@ func (p *dnsOverTLS) exchangeWithConn(
 		return reply, dns.ErrId
 	}
 
-	return reply, err
+	return reply, validateResponse(req, reply)
 }
 
 // tlsDial is basically the same as tls.DialWithDialer, but we will call our own
@@ -271,7 +303,7 @@ func tlsDial(
 		panic(fmt.Errorf("dnsproxy: tls dial: setting deadline: %w", err))
 	}
 
-	err = conn.Handshake()
+	err = conn.HandshakeContext(ctx)
 	if err != nil {
 		return nil, errors.WithDeferred(err, conn.Close())
 	}
