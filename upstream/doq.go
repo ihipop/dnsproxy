@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/url"
 	"os"
 	"runtime"
@@ -364,31 +363,10 @@ func (p *dnsOverQUIC) openConnection(ctx context.Context) (conn *quic.Conn, err 
 		return nil, fmt.Errorf("bootstrapping %s: %w", p.addr, err)
 	}
 
-	// We're using bootstrapped address instead of what's passed to the function
-	// it does not create an actual connection, but it helps us determine
-	// what IP is actually reachable (when there're v4/v6 addresses).
-	rawConn, err := dialContext(ctx, "udp", "")
-	if err != nil {
-		return nil, fmt.Errorf("dialing raw connection to %s: %w", p.addr, err)
-	}
-
-	// It's never actually used.
-	err = rawConn.Close()
-	if err != nil {
-		p.logger.DebugContext(ctx, "closing raw connection", "addr", p.addr, slogutil.KeyError, err)
-	}
-
-	udpConn, ok := rawConn.(*net.UDPConn)
-	if !ok {
-		return nil, fmt.Errorf("unexpected type %T of connection; should be %T", rawConn, udpConn)
-	}
-
-	addr := udpConn.RemoteAddr().String()
-
 	ctx, cancel := p.withDeadline(ctx)
 	defer cancel()
 
-	conn, err = quic.DialAddrEarly(ctx, addr, p.tlsConf.Clone(), p.getQUICConfig())
+	conn, err = dialQUIC(ctx, dialContext, p.tlsConf.Clone(), p.getQUICConfig())
 	if err != nil {
 		return nil, fmt.Errorf("dialing quic connection to %s: %w", p.addr, err)
 	}

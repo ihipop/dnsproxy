@@ -584,7 +584,7 @@ func (p *dnsOverHTTPS) createTransportH3(
 		return nil, errors.Error("HTTP3 support is not enabled")
 	}
 
-	addr, err := p.probeH3(ctx, tlsConfig, dialContext)
+	err = p.probeH3(ctx, tlsConfig, dialContext)
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +599,7 @@ func (p *dnsOverHTTPS) createTransportH3(
 			tlsCfg *tls.Config,
 			cfg *quic.Config,
 		) (c *quic.Conn, err error) {
-			return quic.DialAddrEarly(ctx, addr, tlsCfg, cfg)
+			return dialQUIC(ctx, dialContext, tlsCfg, cfg)
 		},
 		DisableCompression: true,
 		TLSClientConfig:    tlsConfig,
@@ -610,33 +610,15 @@ func (p *dnsOverHTTPS) createTransportH3(
 }
 
 // probeH3 runs a test to check whether QUIC is faster than TLS for this
-// upstream.  If the test is successful it will return the address that we
-// should use to establish the QUIC connections.
+// upstream.
 func (p *dnsOverHTTPS) probeH3(
 	ctx context.Context,
 	tlsConfig *tls.Config,
 	dialContext bootstrap.DialHandler,
-) (addr string, err error) {
-	// We're using bootstrapped address instead of what's passed to the function
-	// it does not create an actual connection, but it helps us determine
-	// what IP is actually reachable (when there are v4/v6 addresses).
-	rawConn, err := dialContext(ctx, "udp", "")
-	if err != nil {
-		return "", fmt.Errorf("failed to dial: %w", err)
-	}
-	// It's never actually used.
-	_ = rawConn.Close()
-
-	udpConn, ok := rawConn.(*net.UDPConn)
-	if !ok {
-		return "", fmt.Errorf("not a UDP connection to %s", p.addrRedacted)
-	}
-
-	addr = udpConn.RemoteAddr().String()
-
+) (err error) {
 	// Avoid spending time on probing if this upstream only supports HTTP/3.
 	if p.supportsH3() && !p.supportsHTTP() {
-		return addr, nil
+		return nil
 	}
 
 	// Use a new *tls.Config with empty session cache for probe connections.
@@ -655,27 +637,27 @@ func (p *dnsOverHTTPS) probeH3(
 	// Run probeQUIC and probeTLS in parallel and see which one is faster.
 	chQUIC := make(chan error, 1)
 	chTLS := make(chan error, 1)
-	go p.probeQUIC(ctx, addr, probeTLSCfg, chQUIC)
+	go p.probeQUIC(ctx, dialContext, probeTLSCfg, chQUIC)
 	go p.probeTLS(ctx, dialContext, probeTLSCfg, chTLS)
 
 	select {
 	case quicErr := <-chQUIC:
 		if quicErr != nil {
 			// QUIC failed, return error since HTTP3 was not preferred.
-			return "", quicErr
+			return quicErr
 		}
 
 		// Return immediately, QUIC was faster.
-		return addr, quicErr
+		return quicErr
 	case tlsErr := <-chTLS:
 		if tlsErr != nil {
 			// Return immediately, TLS failed.
 			p.logger.DebugContext(ctx, "probing tls", slogutil.KeyError, tlsErr)
 
-			return addr, nil
+			return nil
 		}
 
-		return "", errors.Error("TLS was faster than QUIC, prefer it")
+		return errors.Error("TLS was faster than QUIC, prefer it")
 	}
 }
 
@@ -683,7 +665,7 @@ func (p *dnsOverHTTPS) probeH3(
 // We run probeQUIC and probeTLS in parallel and see which one is faster.
 func (p *dnsOverHTTPS) probeQUIC(
 	ctx context.Context,
-	addr string,
+	dialContext bootstrap.DialHandler,
 	tlsConfig *tls.Config,
 	ch chan error,
 ) {
@@ -697,7 +679,7 @@ func (p *dnsOverHTTPS) probeQUIC(
 	ctx, cancel := context.WithTimeout(ctx, t)
 	defer cancel()
 
-	conn, err := quic.DialAddrEarly(ctx, addr, tlsConfig, p.getQUICConfig())
+	conn, err := dialQUIC(ctx, dialContext, tlsConfig, p.getQUICConfig())
 	if err != nil {
 		ch <- fmt.Errorf("opening quic connection to %s: %w", p.addrRedacted, err)
 		return

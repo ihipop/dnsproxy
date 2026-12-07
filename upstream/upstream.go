@@ -64,8 +64,8 @@ type Options struct {
 	// DialContext creates an unencrypted connection to the upstream host:port.
 	// If set, it replaces bootstrap dialing and owns address resolution. TLS
 	// authentication still uses the configured upstream hostname. It must be
-	// safe for concurrent calls and honor ctx. UDP connections must implement
-	// net.PacketConn for QUIC. DNSCrypt does not support this option.
+	// safe for concurrent calls and honor ctx. UDP connections must preserve
+	// datagram boundaries and have a remote address. DNSCrypt does not support it.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
 	// Logger is used for logging during parsing and upstream exchange.  If nil,
