@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -140,8 +141,11 @@ func TestDialContextQUIC(t *testing.T) {
 							if err != nil || r.Id != q.Id {
 								t.Fatalf("exchange: %v, %v", r, err)
 							}
-						} else if err == nil {
-							t.Fatal("wrong TLS identity accepted")
+						} else {
+							var hostnameErr x509.HostnameError
+							if !errors.As(err, &hostnameErr) {
+								t.Fatalf("wrong TLS identity: %v", err)
+							}
 						}
 					}
 					_ = u.Close()
