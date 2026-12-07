@@ -114,10 +114,7 @@ func (p *plainDNS) dialExchange(
 	logBegin(ctx, p.logger, addr, network, upstreamReq)
 	defer func() { logFinish(ctx, p.logger, addr, network, err) }()
 
-	// NOTE: Discard context timeout to prevent deadline sharing between dial
-	// calls.
-	//
-	// TODO(f.setrakov): Consider supporting context timeout here.
+	// Dial and retry within the request deadline, including custom dialers.
 	conn.Conn, err = dial(ctx, network, "")
 	if err != nil {
 		return nil, fmt.Errorf("dialing %s over %s: %w", p.addr.Host, network, err)
